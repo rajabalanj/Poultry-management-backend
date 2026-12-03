@@ -21,6 +21,7 @@ from models.batch import Batch
 from models.bovanswhitelayerperformance import BovansWhiteLayerPerformance
 from models.bv300_layer_performance import BV300LayerPerformance
 from models.bv300_rearing_performance import BV300RearingPerformance
+from models.highline_performance import HighlinePerformance
 from models.app_config import AppConfig
 from models.daily_batch import DailyBatch
 from models.inventory_items import InventoryItem
@@ -42,20 +43,55 @@ class DecimalEncoder(json.JSONEncoder):
 def _is_layer_age(age_str):
     """Return True if age_str represents >= 18 (weeks). Age may be stored as string like '18.3'."""
     try:
-        return age_str > 17
+        return float(age_str) > 17
     except (ValueError, TypeError):
         return False
 
 
-def _get_standard_source(db: Session, tenant_id: str):
+def _weighted_hd_metrics(rows):
+    layer_rows = [row for row in rows if _is_layer_age(row.age)]
+    hen_days = sum(max(float(row.closing_count or 0), 0) for row in layer_rows)
+    eggs = sum(
+        float(row.total_eggs or 0)
+        for row in layer_rows
+        if float(row.closing_count or 0) > 0
+    )
+    standard_rows = [
+        (float(row.standard_hen_day_percentage), float(row.closing_count or 0))
+        for row in layer_rows
+        if row.standard_hen_day_percentage is not None and float(row.closing_count or 0) > 0
+    ]
+    standard_hen_days = sum(weight for _, weight in standard_rows)
+    weighted_standard = sum(value * weight for value, weight in standard_rows)
+
+    return (
+        eggs / hen_days if hen_days else 0,
+        weighted_standard / standard_hen_days if standard_hen_days else 0,
+    )
+
+
+def _get_standard_source(db: Session, tenant_id: str, batch_id: Optional[int] = None):
     if not tenant_id:
         return "bovans"
+
+    if batch_id is not None:
+        batch_source = db.query(Batch.performance_standard_source).filter(
+            Batch.id == batch_id,
+            Batch.tenant_id == tenant_id
+        ).scalar()
+        if batch_source and str(batch_source).strip():
+            normalized = str(batch_source).strip().lower().replace('-', '').replace('_', '')
+            if normalized in ["bovans", "bv300", "highline"]:
+                return normalized
+
     config = db.query(AppConfig).filter(
         AppConfig.tenant_id == tenant_id,
         AppConfig.name == "performance_standard_source"
     ).first()
-    if config and config.value and config.value.lower() in ["bovans", "bv300"]:
-        return config.value.lower()
+    if config and config.value and str(config.value).strip():
+        normalized = str(config.value).strip().lower().replace('-', '').replace('_', '')
+        if normalized in ["bovans", "bv300", "highline"]:
+            return normalized
     return "bovans"
 
 
@@ -69,8 +105,11 @@ def _get_standard_lookup_week(source: str, week: int):
     return min(max(week, 1), 100)
 
 
-def _get_standard_performance(db: Session, tenant_id: str, age_weeks: int):
-    source = _get_standard_source(db, tenant_id)
+def _get_standard_performance(db: Session, tenant_id: str, age_weeks: int, batch_id: Optional[int] = None):
+    source = _get_standard_source(db, tenant_id, batch_id)
+    if age_weeks is None:
+        return None
+
     if source == "bv300":
         if age_weeks <= 18:
             model = BV300RearingPerformance
@@ -78,14 +117,21 @@ def _get_standard_performance(db: Session, tenant_id: str, age_weeks: int):
         else:
             model = BV300LayerPerformance
             age_weeks = min(max(age_weeks, 19), 80)
+    elif source == "highline":
+        model = HighlinePerformance
+        age_weeks = min(max(age_weeks, 1), 100)
     else:
         model = BovansWhiteLayerPerformance
         age_weeks = min(max(age_weeks, 1), 100)
 
-    return db.query(model).filter(
-        model.age_weeks == age_weeks,
-        model.tenant_id == tenant_id
-    ).first()
+    query = db.query(model).filter(model.age_weeks == age_weeks)
+    if hasattr(model, "tenant_id"):
+        # Match tenant-specific standard first, otherwise fall back to global (tenant_id is NULL) or any row
+        standard = query.filter(model.tenant_id == tenant_id).first()
+        if not standard:
+            standard = query.filter(model.tenant_id.is_(None)).first()
+        return standard
+    return query.first()
 
 
 def get_daily_batches_by_date_range(db: Session, start_date: date, end_date: date, tenant_id: str):
@@ -169,11 +215,13 @@ def _calculate_cumulative_report(db: Session, batch_id: int, current_week: int, 
     # Calculate cumulative feed from week 18 to current week
     cum_feed_total = 0
     cum_egg_total = 0
-    for week_num in range(17, current_week + 1):
+    for w in range(18, current_week + 1):
+        week_start_age = (w - 1) + 0.1
+        week_end_age = (w - 1) + 0.7
         week_batches = db.query(DailyBatch).filter(
             DailyBatch.batch_id == batch_id,
-            DailyBatch.age >= week_num + 0.1,
-            DailyBatch.age <= week_num + 0.7,
+            DailyBatch.age >= week_start_age,
+            DailyBatch.age <= week_end_age,
             DailyBatch.tenant_id == tenant_id
         ).all()
         
@@ -183,15 +231,15 @@ def _calculate_cumulative_report(db: Session, batch_id: int, current_week: int, 
         week_eggs = sum(batch.total_eggs for batch in week_batches if batch.total_eggs is not None)
         cum_egg_total += week_eggs
     
-    # Get standard data for current week based on tenant preference
-    source = _get_standard_source(db, tenant_id)
+    # Get standard data using the batch selection or tenant-wide fallback.
+    source = _get_standard_source(db, tenant_id, batch_id)
     lookup_week = current_week
     if source == "bovans":
         lookup_week = 100 if current_week > 100 else current_week
     else:
         lookup_week = _get_standard_lookup_week(source, current_week)
 
-    standard_data = _get_standard_performance(db, tenant_id, lookup_week)
+    standard_data = _get_standard_performance(db, tenant_id, lookup_week, batch_id)
     
     # Section 1: Feed data
     standard_cum_feed = 0.0
@@ -231,6 +279,13 @@ def _calculate_cumulative_report(db: Session, batch_id: int, current_week: int, 
         elif hasattr(standard_data, "daily_feed_intake_g") and standard_data.daily_feed_intake_g is not None:
             standard_feed_per_day = float(standard_data.daily_feed_intake_g)
 
+    standard_weekly_egg = 5.0
+    if standard_data:
+        if hasattr(standard_data, "eggs_per_bird_weekly") and standard_data.eggs_per_bird_weekly is not None:
+            standard_weekly_egg = float(standard_data.eggs_per_bird_weekly)
+        elif hasattr(standard_data, "lay_percent") and standard_data.lay_percent is not None:
+            standard_weekly_egg = round(7.0 * float(standard_data.lay_percent) / 100.0, 2)
+
     section1 = {
         "cum_feed": {
             "cum": float(cum_feed_total),
@@ -253,7 +308,7 @@ def _calculate_cumulative_report(db: Session, batch_id: int, current_week: int, 
         "weekly_egg": {
             "cum": float(current_summary["total_eggs"]),
             "actual": round(float(current_summary["total_eggs"]) / current_summary["opening_count"], 4) if current_summary["opening_count"] > 0 else 0.0,
-            "standard": 5,
+            "standard": standard_weekly_egg,
             "diff": 0  # Will calculate after
         }
     }
@@ -320,7 +375,7 @@ def _calculate_summary(batches: list[DailyBatch], query_start_date: date, query_
     highest_age = 0.0
     for b in batches:
         try:
-            age_val = b.age
+            age_val = float(b.age) if b.age is not None else 0.0
             if age_val > highest_age:
                 highest_age = age_val
         except (ValueError, TypeError):
@@ -335,27 +390,8 @@ def _calculate_summary(batches: list[DailyBatch], query_start_date: date, query_
     total_eggs = total_table_eggs + total_jumbo + total_cr
 
     # Filter for layer batches (age >= 18 weeks) for HD calculations
-    layer_batches = []
-    for b in batches:
-        try:
-            # Only include batches that are 18 weeks or older
-            if b.age > 17:
-                layer_batches.append(b)
-        except (ValueError, TypeError):
-            # Ignore if age is not a valid number
-            continue
-
-    # Calculate averages only on layer batches
-    if layer_batches:
-        # Ensure hd and standard_hen_day_percentage are not None before summing
-        hd_values = [b.hd for b in layer_batches if b.hd is not None]
-        avg_hd = sum(hd_values) / len(hd_values) if hd_values else 0
-
-        standard_hd_values = [b.standard_hen_day_percentage for b in layer_batches if b.standard_hen_day_percentage is not None]
-        avg_standard_hd = sum(standard_hd_values) / len(standard_hd_values) if standard_hd_values else 0
-    else:
-        avg_hd = 0
-        avg_standard_hd = 0
+    layer_batches = [b for b in batches if _is_layer_age(b.age)]
+    avg_hd, avg_standard_hd = _weighted_hd_metrics(layer_batches)
 
     return {
         "opening_count": summary_opening_count,
@@ -462,6 +498,7 @@ def get_weekly_layer_report(
             "batch_type": batch.batch_type,
             "hd": batch.hd,
             "standard_hen_day_percentage": batch.standard_hen_day_percentage if batch.standard_hen_day_percentage is not None else None,
+            "performance_standard_source": _get_standard_source(db, tenant_id, batch_id),
             "actual_feed_consumed": actual_feed_consumed,
             "standard_feed_consumption": standard_feed_consumption,
             "is_active": batch.batch.is_active,
@@ -547,6 +584,7 @@ def get_snapshot(start_date: str, end_date: str, batch_id: Optional[int] = None,
                 "batch_type": batch.batch_type,
                 "hd": batch.hd,
                 "standard_hen_day_percentage": batch.standard_hen_day_percentage if batch.standard_hen_day_percentage is not None else None,
+                "performance_standard_source": _get_standard_source(db, tenant_id, batch_id),
                 "actual_feed_consumed": actual_feed_consumed,
                 "standard_feed_consumption": standard_feed_consumption,
                 "is_active": batch_obj.is_active,
@@ -637,21 +675,12 @@ def get_snapshot(start_date: str, end_date: str, batch_id: Optional[int] = None,
             total_cr = sum(r.cr or 0 for r in rows)
             total_eggs = total_table_eggs + total_jumbo + total_cr
 
-            # hd average and standard hd average across layer days
-            layer_rows = [r for r in rows if _is_layer_age(r.age)]
-            if layer_rows:
-                hd_values = [r.hd for r in layer_rows if r.hd is not None]
-                avg_hd = sum(hd_values) / len(hd_values) if hd_values else 0
-                std_hd_values = [r.standard_hen_day_percentage for r in layer_rows if r.standard_hen_day_percentage is not None]
-                avg_std_hd = sum(std_hd_values) / len(std_hd_values) if std_hd_values else 0
-            else:
-                avg_hd = 0
-                avg_std_hd = 0
+            avg_hd, avg_std_hd = _weighted_hd_metrics(rows)
 
             highest_age = 0.0
             for r in rows:
                 try:
-                    a = r.age
+                    a = float(r.age) if r.age is not None else 0.0
                     if a > highest_age:
                         highest_age = a
                 except (ValueError, TypeError):
@@ -682,13 +711,12 @@ def get_snapshot(start_date: str, end_date: str, batch_id: Optional[int] = None,
                 "batch_type": last.batch_type,
                 "is_active": first.batch.is_active,
                 "birds_added": total_birds_added,
+                "performance_standard_source": _get_standard_source(db, tenant_id, batch_id),
             })
         # import pdb; pdb.set_trace()
 
         if detailed_result:
-            layer_batches_in_detailed = [r for r in detailed_result if r.get("batch_type") == "Layer"]
-            avg_hd = sum(r['hd'] for r in layer_batches_in_detailed) / len(layer_batches_in_detailed) if layer_batches_in_detailed else 0
-            avg_std_hd = sum(r['standard_hen_day_percentage'] for r in layer_batches_in_detailed) / len(layer_batches_in_detailed) if layer_batches_in_detailed else 0
+            avg_hd, avg_std_hd = _weighted_hd_metrics(daily_rows)
 
             summary_data = {
                 "opening_count": sum(r['opening_count'] for r in detailed_result),
@@ -766,8 +794,11 @@ def write_daily_report_excel(batches, report_date=None, file_path=None, tenant_i
     ws.append(header2)
     
     # Write batch rows
-    total_open = total_mort = total_culls = total_closing = total_table = total_jumbo = total_cr = total_total = total_hd_percent = 0
+    total_open = total_mort = total_culls = total_closing = 0
+    total_table = total_jumbo = total_cr = total_total = 0
     for batch in batches:
+        std_hd = round(float(batch.standard_hen_day_percentage), 4) if getattr(batch, "standard_hen_day_percentage", None) is not None else 0
+        hd_val = round(float(batch.hd), 4) if getattr(batch, "hd", None) is not None else 0
         row = [
             batch.batch_no,
             batch.shed_id,
@@ -780,8 +811,8 @@ def write_daily_report_excel(batches, report_date=None, file_path=None, tenant_i
             getattr(batch, "jumbo", 0),
             getattr(batch, "cr", 0),
             getattr(batch, "total", 0),
-            round(batch.hd, 4) if batch.hd is not None else 0,
-            0
+            hd_val,
+            std_hd
         ]
         ws.append(row)
         total_open += batch.opening_count
@@ -792,16 +823,16 @@ def write_daily_report_excel(batches, report_date=None, file_path=None, tenant_i
         total_jumbo += getattr(batch, "jumbo", 0)
         total_cr += getattr(batch, "cr", 0)
         total_total += getattr(batch, "total", 0)
-        # Accumulate hd values for totals
-        total_hd_percent += round(batch.hd, 4) if batch.hd is not None else 0
-        
+
+    # Calculate weighted HD metrics using the same logic as the API report.
+    overall_hd, overall_standard_hd = _weighted_hd_metrics(batches)
 
     # Write totals row
     ws.append([
         "TOTAL", "", 0, total_open, total_mort, total_culls, total_closing,
         total_table, total_jumbo, total_cr, total_total,
-         round(total_hd_percent / len(batches) if batches else 0, 4),
-         0
+        round(overall_hd, 4),
+        round(overall_standard_hd, 4)
     ])
 
     # Apply formatting

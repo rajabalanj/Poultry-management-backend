@@ -199,6 +199,7 @@ def get_all_batches(
             "date": batch.date,
             "tenant_id": batch.tenant_id,
             "batch_type": batch.batch_type,
+            "performance_standard_source": batch.performance_standard_source,
             "current_shed": shed_info,
             "is_active": batch.is_active
         }
@@ -214,6 +215,7 @@ def read_batches(batch_date: date, skip: int = 0, limit: int = 100, db: Session 
     result = []
     for batch in batches:
         d = batch.__dict__.copy()
+        d["performance_standard_source"] = batch.batch.performance_standard_source
         try:
             d['batch_type'] = batch.batch_type
         except Exception:
@@ -251,6 +253,7 @@ def read_batch(batch_id: int, db: Session = Depends(get_db), tenant_id: str = De
         "date": db_batch.date,
         "tenant_id": db_batch.tenant_id,
         "batch_type": db_batch.batch_type,
+        "performance_standard_source": db_batch.performance_standard_source,
         "current_shed": shed_info,
         "is_active": db_batch.is_active
     }
@@ -275,6 +278,19 @@ def update_batch(
 
     if not db_batch.is_active:
         raise HTTPException(status_code=400, detail="Closed batches cannot be updated.")
+
+    if "performance_standard_source" in batch_data:
+        raw_source = batch_data["performance_standard_source"]
+        if raw_source is None or raw_source == "":
+            batch_data["performance_standard_source"] = None
+        else:
+            clean_source = str(raw_source).strip().lower()
+            if clean_source not in ("bovans", "bv300", "highline"):
+                raise HTTPException(
+                    status_code=422,
+                    detail="performance_standard_source must be 'bovans', 'bv300', 'highline', or null"
+                )
+            batch_data["performance_standard_source"] = clean_source
 
     db_batch.updated_at = datetime.now(pytz.timezone('Asia/Kolkata'))
     db_batch.updated_by = get_user_identifier(user)

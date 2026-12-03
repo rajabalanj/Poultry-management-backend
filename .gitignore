@@ -48,3 +48,10 @@ backend/temp_receipts
 backend/temp_bills
 
 backend/scripts/
+
+
+# Python virtual environments
+.venv/
+.venv-py310/
+backend/.venv/
+backend/.venv-py310/

@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, DateTime, ForeignKey, func, case, cast, Date, Numeric
+from sqlalchemy import Column, Integer, String, DateTime, ForeignKey, func, case, cast, Date, Numeric, select
 from sqlalchemy.orm import relationship
 from database import Base
 from datetime import datetime
@@ -6,6 +6,8 @@ from sqlalchemy.ext.hybrid import hybrid_property
 from models.bovanswhitelayerperformance import BovansWhiteLayerPerformance
 from models.bv300_layer_performance import BV300LayerPerformance
 from models.bv300_rearing_performance import BV300RearingPerformance
+from models.highline_performance import HighlinePerformance
+from models.batch import Batch
 from models.app_config import AppConfig
 from sqlalchemy.orm import object_session
 from models.composition_usage_history import CompositionUsageHistory
@@ -15,24 +17,51 @@ from models.audit_mixin import TimestampMixin
 import pytz
 
 
-def _get_standard_source(session, tenant_id):
+def _get_standard_source(session, tenant_id, batch_id=None):
     if not tenant_id or not session:
         return "bovans"
+
+    if batch_id is not None:
+        batch_source = session.query(Batch.performance_standard_source).filter(
+            Batch.id == batch_id,
+            Batch.tenant_id == tenant_id
+        ).scalar()
+        if batch_source and str(batch_source).strip():
+            normalized = str(batch_source).strip().lower().replace('-', '').replace('_', '')
+            if normalized in ("bv300", "bovans", "highline"):
+                return normalized
+
     config = session.query(AppConfig).filter(
         AppConfig.tenant_id == tenant_id,
         AppConfig.name == "performance_standard_source"
     ).first()
-    if not config or not config.value:
+    if not config or not config.value or not str(config.value).strip():
         return "bovans"
 
-    normalized = config.value.strip().lower().replace('-', '').replace('_', '')
-    if normalized == "bv300":
-        return "bv300"
-
-    if normalized == "bovans":
-        return "bovans"
+    normalized = str(config.value).strip().lower().replace('-', '').replace('_', '')
+    if normalized in ("bv300", "bovans", "highline"):
+        return normalized
 
     return "bovans"
+
+
+def _standard_source_expression(daily_batch_cls):
+    tenant_source = select(AppConfig.value).where(
+        AppConfig.tenant_id == daily_batch_cls.tenant_id,
+        AppConfig.name == "performance_standard_source"
+    ).scalar_subquery()
+    batch_source = select(Batch.performance_standard_source).where(
+        Batch.id == daily_batch_cls.batch_id,
+        Batch.tenant_id == daily_batch_cls.tenant_id
+    ).scalar_subquery()
+    source = func.coalesce(func.nullif(batch_source, ''), func.nullif(tenant_source, ''), "bovans")
+    normalized_source = func.replace(func.replace(func.lower(source), '_', ''), '-', '')
+    return case(
+        (normalized_source == 'bv300', 'bv300'),
+        (normalized_source == 'bovans', 'bovans'),
+        (normalized_source == 'highline', 'highline'),
+        else_='bovans'
+    )
 
 
 def _get_standard_lookup_age(age_in_weeks, source):
@@ -40,13 +69,15 @@ def _get_standard_lookup_age(age_in_weeks, source):
         return None
 
     try:
-        age_in_weeks = int(age_in_weeks)
+        age_in_weeks = int(float(age_in_weeks))
     except (ValueError, TypeError):
         return None
 
     if source == "bv300":
+    # Age below 1 week uses the first rearing standard
         if age_in_weeks < 1:
-            age_in_weeks = 1
+            return 1
+
         # Rearing covers week 1-18, layer covers week 19-80
         if age_in_weeks < 18:
             lookup_age = age_in_weeks + 1
@@ -55,6 +86,9 @@ def _get_standard_lookup_age(age_in_weeks, source):
             lookup_age = age_in_weeks + 1
             return min(max(lookup_age, 19), 80)
 
+    if source == "highline":
+        return min(max(age_in_weeks + 1, 1), 100)
+
     # Default Bovans behavior
     lookup_age = age_in_weeks + 1
     if lookup_age < 1:
@@ -62,8 +96,8 @@ def _get_standard_lookup_age(age_in_weeks, source):
     return min(lookup_age, 100)
 
 
-def _get_standard_performance(session, tenant_id, age_weeks):
-    source = _get_standard_source(session, tenant_id)
+def _get_standard_performance(session, tenant_id, age_weeks, batch_id=None):
+    source = _get_standard_source(session, tenant_id, batch_id)
     if age_weeks is None:
         return None
 
@@ -74,14 +108,21 @@ def _get_standard_performance(session, tenant_id, age_weeks):
         else:
             model = BV300LayerPerformance
             age_weeks = min(max(age_weeks, 19), 80)
+    elif source == "highline":
+        model = HighlinePerformance
+        age_weeks = min(max(age_weeks, 1), 100)
     else:
         model = BovansWhiteLayerPerformance
         age_weeks = min(max(age_weeks, 1), 100)
 
-    return session.query(model).filter(
-        model.age_weeks == age_weeks,
-        model.tenant_id == tenant_id
-    ).first()
+    query = session.query(model).filter(model.age_weeks == age_weeks)
+    if hasattr(model, "tenant_id"):
+        # Match tenant-specific standard first, otherwise fall back to global (tenant_id is NULL) or any row
+        standard = query.filter(model.tenant_id == tenant_id).first()
+        if not standard:
+            standard = query.filter(model.tenant_id.is_(None)).first()
+        return standard
+    return query.first()
 
 
 class DailyBatch(Base, TimestampMixin):
@@ -143,17 +184,19 @@ class DailyBatch(Base, TimestampMixin):
             return None
 
         try:
-            age_in_weeks = int(self.age)
+            age_in_weeks = int(float(self.age))
         except (ValueError, TypeError):
             return None
 
-        source = _get_standard_source(session, self.tenant_id)
+        source = _get_standard_source(session, self.tenant_id, self.batch_id)
         # bv300 rearing has no lay_percent — only layer phase does
-        if source == "bv300" and age_in_weeks < 18:
+        if source in ("bv300", "highline") and age_in_weeks < 18:
             return None
 
         lookup_age = _get_standard_lookup_age(age_in_weeks, source)
-        standard_performance = _get_standard_performance(session, self.tenant_id, lookup_age)
+        standard_performance = _get_standard_performance(
+            session, self.tenant_id, lookup_age, self.batch_id
+        )
 
         if not standard_performance:
             return None
@@ -165,29 +208,15 @@ class DailyBatch(Base, TimestampMixin):
 
     @standard_hen_day_percentage.expression
     def standard_hen_day_percentage(cls):
-        from sqlalchemy import select, Integer, case, cast, func
+        from sqlalchemy import select, Integer, case, cast, func, or_
 
-        source_expr = select(func.coalesce(AppConfig.value, 'bovans')).where(
-            AppConfig.tenant_id == cls.tenant_id,
-            AppConfig.name == 'performance_standard_source'
-        ).scalar_subquery()
-        normalized_source = func.replace(func.replace(func.lower(source_expr), '_', ''), '-', '')
-        standard_source = case(
-            (normalized_source == 'bv300', 'bv300'),
-            (normalized_source == 'bovans', 'bovans'),
-            else_='bovans'
-        )
+        standard_source = _standard_source_expression(cls)
 
         age_in_weeks_expr = cast(cls.age, Integer)
         bovans_lookup_age = case(
             (age_in_weeks_expr < 1, 1),
             (age_in_weeks_expr >= 100, 100),
             else_=age_in_weeks_expr + 1
-        )
-        bv300_lookup_age = case(
-            (age_in_weeks_expr < 1, 1),
-            (age_in_weeks_expr < 18, (age_in_weeks_expr + 1)),
-            else_=(age_in_weeks_expr + 1)
         )
         bv300_lookup_age = case(
             (age_in_weeks_expr < 18, case((age_in_weeks_expr < 1, 1), else_=age_in_weeks_expr + 1)),
@@ -199,25 +228,31 @@ class DailyBatch(Base, TimestampMixin):
             else_=bovans_lookup_age
         )
 
-        bv300_rearing_lay = select(BV300RearingPerformance.lay_percent).where(
-            BV300RearingPerformance.age_weeks == lookup_age_expr,
-            BV300RearingPerformance.tenant_id == cls.tenant_id
-        ).limit(1).scalar_subquery()
-
         bv300_layer_lay = select(BV300LayerPerformance.lay_percent).where(
             BV300LayerPerformance.age_weeks == lookup_age_expr,
-            BV300LayerPerformance.tenant_id == cls.tenant_id
-        ).limit(1).scalar_subquery()
+            or_(
+                BV300LayerPerformance.tenant_id == cls.tenant_id,
+                BV300LayerPerformance.tenant_id.is_(None)
+            )
+        ).order_by(case((BV300LayerPerformance.tenant_id == cls.tenant_id, 0), else_=1)).limit(1).scalar_subquery()
 
         bovans_lay = select(BovansWhiteLayerPerformance.lay_percent).where(
             BovansWhiteLayerPerformance.age_weeks == lookup_age_expr,
-            BovansWhiteLayerPerformance.tenant_id == cls.tenant_id
-        ).limit(1).scalar_subquery()
+            or_(
+                BovansWhiteLayerPerformance.tenant_id == cls.tenant_id,
+                BovansWhiteLayerPerformance.tenant_id.is_(None)
+            )
+        ).order_by(case((BovansWhiteLayerPerformance.tenant_id == cls.tenant_id, 0), else_=1)).limit(1).scalar_subquery()
 
-        bv300_lay = case((lookup_age_expr <= 18, bv300_rearing_lay), else_=bv300_layer_lay)
+        bv300_lay = case((age_in_weeks_expr < 18, None), else_=bv300_layer_lay)
+        highline_lay = select(HighlinePerformance.lay_percent).where(
+            HighlinePerformance.age_weeks == lookup_age_expr,
+        ).limit(1).scalar_subquery()
+        highline_lay = case((age_in_weeks_expr < 18, None), else_=highline_lay)
 
         return case(
             (standard_source == 'bv300', bv300_lay),
+            (standard_source == 'highline', highline_lay),
             else_=bovans_lay
         )
     
@@ -228,13 +263,15 @@ class DailyBatch(Base, TimestampMixin):
             return None
 
         try:
-            age_in_weeks = int(self.age)
+            age_in_weeks = int(float(self.age))
         except (ValueError, TypeError):
             return None
 
-        source = _get_standard_source(session, self.tenant_id)
+        source = _get_standard_source(session, self.tenant_id, self.batch_id)
         lookup_age = _get_standard_lookup_age(age_in_weeks, source)
-        standard_performance = _get_standard_performance(session, self.tenant_id, lookup_age)
+        standard_performance = _get_standard_performance(
+            session, self.tenant_id, lookup_age, self.batch_id
+        )
 
         if not standard_performance or not hasattr(standard_performance, "feed_intake_per_day_g"):
             return None
@@ -243,28 +280,14 @@ class DailyBatch(Base, TimestampMixin):
 
     @standard_feed_in_grams.expression
     def standard_feed_in_grams(cls):
-        from sqlalchemy import select, case, cast, Integer, func
+        from sqlalchemy import select, case, cast, Integer, func, or_
 
-        source_expr = select(func.coalesce(AppConfig.value, 'bovans')).where(
-            AppConfig.tenant_id == cls.tenant_id,
-            AppConfig.name == 'performance_standard_source'
-        ).scalar_subquery()
-        normalized_source = func.replace(func.replace(func.lower(source_expr), '_', ''), '-', '')
-        standard_source = case(
-            (normalized_source == 'bv300', 'bv300'),
-            (normalized_source == 'bovans', 'bovans'),
-            else_='bovans'
-        )
+        standard_source = _standard_source_expression(cls)
 
         age_in_weeks_expr = cast(cls.age, Integer)
         bovans_lookup_age = case(
             (age_in_weeks_expr < 1, 1),
             (age_in_weeks_expr >= 100, 100),
-            else_=age_in_weeks_expr + 1
-        )
-        bv300_lookup_age = case(
-            (age_in_weeks_expr < 1, 1),
-            (age_in_weeks_expr < 18, age_in_weeks_expr + 1),
             else_=age_in_weeks_expr + 1
         )
         bv300_lookup_age = case(
@@ -279,23 +302,36 @@ class DailyBatch(Base, TimestampMixin):
 
         bv300_rearing_feed = select(BV300RearingPerformance.feed_intake_per_day_g).where(
             BV300RearingPerformance.age_weeks == lookup_age_expr,
-            BV300RearingPerformance.tenant_id == cls.tenant_id
-        ).limit(1).scalar_subquery()
+            or_(
+                BV300RearingPerformance.tenant_id == cls.tenant_id,
+                BV300RearingPerformance.tenant_id.is_(None)
+            )
+        ).order_by(case((BV300RearingPerformance.tenant_id == cls.tenant_id, 0), else_=1)).limit(1).scalar_subquery()
 
         bv300_layer_feed = select(BV300LayerPerformance.feed_intake_per_day_g).where(
             BV300LayerPerformance.age_weeks == lookup_age_expr,
-            BV300LayerPerformance.tenant_id == cls.tenant_id
-        ).limit(1).scalar_subquery()
+            or_(
+                BV300LayerPerformance.tenant_id == cls.tenant_id,
+                BV300LayerPerformance.tenant_id.is_(None)
+            )
+        ).order_by(case((BV300LayerPerformance.tenant_id == cls.tenant_id, 0), else_=1)).limit(1).scalar_subquery()
 
         bovans_feed = select(BovansWhiteLayerPerformance.feed_intake_per_day_g).where(
             BovansWhiteLayerPerformance.age_weeks == lookup_age_expr,
-            BovansWhiteLayerPerformance.tenant_id == cls.tenant_id
-        ).limit(1).scalar_subquery()
+            or_(
+                BovansWhiteLayerPerformance.tenant_id == cls.tenant_id,
+                BovansWhiteLayerPerformance.tenant_id.is_(None)
+            )
+        ).order_by(case((BovansWhiteLayerPerformance.tenant_id == cls.tenant_id, 0), else_=1)).limit(1).scalar_subquery()
 
         bv300_feed = case((lookup_age_expr <= 18, bv300_rearing_feed), else_=bv300_layer_feed)
+        highline_feed = select(HighlinePerformance.feed_intake_per_day_g).where(
+            HighlinePerformance.age_weeks == lookup_age_expr,
+        ).limit(1).scalar_subquery()
 
         return case(
             (standard_source == 'bv300', bv300_feed),
+            (standard_source == 'highline', highline_feed),
             else_=bovans_feed
         )
 

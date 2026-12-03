@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 
 # --- Brute Force Tenant Restrictions ---
 router = APIRouter(
+    tags=["Daily Batch"],
     dependencies=[
         Depends(get_current_user),
         Depends(check_feature_restriction("BATCH_MANAGEMENT"))
@@ -555,7 +556,7 @@ def update_daily_batch(
             setattr(daily_batch, key, payload[key])
 
     # Update other allowed fields dynamically
-    excluded_fields = {"shed_id", "age", "mortality", "culls", "birds_added", "opening_count", "table_eggs", "cr", "jumbo", "closing_count", "total_eggs", "hd", "standard_hen_day_percentage"}
+    excluded_fields = {"shed_id", "age", "mortality", "culls", "birds_added", "opening_count", "table_eggs", "cr", "jumbo", "closing_count", "total_eggs", "hd", "standard_hen_day_percentage", "performance_standard_source"}
     for key, value in payload.items():
         if key not in excluded_fields and hasattr(daily_batch, key):
             setattr(daily_batch, key, value)
@@ -610,6 +611,7 @@ def update_daily_batch(
     response_data['total_eggs'] = daily_batch.total_eggs
     response_data['hd'] = daily_batch.hd
     response_data['standard_hen_day_percentage'] = daily_batch.standard_hen_day_percentage
+    response_data['performance_standard_source'] = batch_obj.performance_standard_source
 
     # Ensure date objects are JSON serializable
     if isinstance(response_data.get('batch_date'), date):
@@ -693,6 +695,7 @@ def create_or_get_daily_batches(
             d['feed_in_kg'] = daily.feed_in_kg
             d['standard_feed_in_kg'] = daily.standard_feed_in_kg
             d['is_active'] = batch.is_active
+            d['performance_standard_source'] = batch.performance_standard_source
             result_list.append(d)
         else:
             # Generate missing daily batch only for active batches
@@ -808,6 +811,7 @@ def create_or_get_daily_batches(
             d['feed_in_kg'] = db_daily.feed_in_kg
             d['standard_feed_in_kg'] = db_daily.standard_feed_in_kg
             d['is_active'] = batch.is_active
+            d['performance_standard_source'] = batch.performance_standard_source
             result_list.append(d)
 
     result_list.sort(key=lambda x: x.get('batch_no', float('inf')))

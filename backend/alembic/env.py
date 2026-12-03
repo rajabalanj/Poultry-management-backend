@@ -1,11 +1,10 @@
 from logging.config import fileConfig
-from sqlalchemy import engine_from_config, pool
 from alembic import context
 from pathlib import Path
 import sys
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
-from database import Base  # Import your Base and any models
+from database import Base, SQLALCHEMY_DATABASE_URL, engine  # Import your Base and any models
 from models import (
     app_config,
     audit_log,
@@ -18,6 +17,7 @@ from models import (
     composition_usage_item,
     composition,
     daily_batch,
+    highline_performance,
     egg_price,
     egg_room_reports,
     inventory_item_audit,
@@ -66,7 +66,8 @@ def run_migrations_offline() -> None:
     script output.
 
     """
-    url = config.get_main_option("sqlalchemy.url")
+
+    url = SQLALCHEMY_DATABASE_URL
     context.configure(
         url=url,
         target_metadata=target_metadata,
@@ -85,11 +86,8 @@ def run_migrations_online() -> None:
     and associate a connection with the context.
 
     """
-    connectable = engine_from_config(
-        config.get_section(config.config_ini_section, {}),
-        prefix="sqlalchemy.",
-        poolclass=pool.NullPool,
-    )
+    from database import engine
+    connectable = engine
 
     with connectable.connect() as connection:
         context.configure(

@@ -26,9 +26,11 @@ These metrics are calculated daily for every individual batch.
 *   **Feed Consumption (Actual)**: Aggregated weight of all feed used for the batch on a specific date.
     *   `Actual Feed (kg) = Σ (Item Weight * Number of Times Prepared)` where item category is 'Feed'.
 
-## 3. Performance Standards (Bovans White / BV300)
+## 3. Performance Standards (Bovans White / BV300 / Highline W-80)
 
-The system compares actual performance against breed standards.
+Each batch can select its own standard, allowing a tenant to use Bovans White, BV300, and Highline W-80 for different flocks at the same time. If a batch has no selection, the tenant-wide `performance_standard_source` configuration is used as a fallback; if that is unset, Bovans is the default. Highline W-80 rearing data covers weeks 1-18; layer data covers weeks 19-100.
+
+The system compares actual performance against the selected breed standard.
 
 *   **Standard Hen Day %**: The expected production percentage derived from the standard table based on the flock's current week.
 *   **Standard Feed Intake**: The recommended daily feed per bird (in grams) based on age.

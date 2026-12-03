@@ -11,7 +11,7 @@ from models.app_config import AppConfig as AppConfigModel
 from utils.auth_utils import get_current_user, get_user_identifier, require_group
 from utils.tenancy import get_tenant_id
 
-router = APIRouter()
+router = APIRouter(tags=["App Configuration"])
 logger = logging.getLogger(__name__)
 
 @router.post("/configurations", response_model=AppConfigOut)
@@ -35,7 +35,7 @@ def update_financial_config_endpoint(config: FinancialConfig, db: Session = Depe
     updated_configs = crud_app_config.update_financial_config(db, config.model_dump(), tenant_id, user_id)
     return updated_configs
 
-# Standard performance source selection endpoint
+# Tenant-wide fallback standard; a batch-level selection takes precedence.
 @router.get("/configurations/standard-performance", response_model=AppConfigOut)
 def get_standard_performance_config(db: Session = Depends(get_db), tenant_id: str = Depends(get_tenant_id), user: dict = Depends(get_current_user)):
     config = crud_app_config.get_config(db, tenant_id, name="performance_standard_source")
@@ -51,8 +51,11 @@ def get_standard_performance_config(db: Session = Depends(get_db), tenant_id: st
 @router.patch("/configurations/standard-performance", response_model=AppConfigOut)
 def update_standard_performance_config(config: AppConfigUpdate, db: Session = Depends(get_db), user: dict = Depends(require_group(["admin"])), tenant_id: str = Depends(get_tenant_id)):
     user_id = get_user_identifier(user)
-    if not config.value or config.value not in ["bovans", "bv300"]:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="performance_standard_source must be 'bovans' or 'bv300'")
+    if not config.value or config.value not in ["bovans", "bv300", "highline"]:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="performance_standard_source must be 'bovans', 'bv300', or 'highline'"
+        )
 
     existing_config = crud_app_config.get_config(db, tenant_id, name="performance_standard_source")
     if existing_config:

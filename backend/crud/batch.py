@@ -1,6 +1,6 @@
 import datetime
 import pytz
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, contains_eager
 from sqlalchemy import and_
 from crud.audit_log import create_audit_log
 from schemas.audit_log import AuditLogCreate
@@ -21,7 +21,7 @@ def get_batch_by_id(db: Session, batch_id: int, tenant_id: str):
 def get_all_batches(db: Session, batch_date: date, tenant_id: str, skip: int = 0, limit: int = 100,):
     query = db.query(DailyBatch).join(Batch).filter(
         DailyBatch.batch_date == batch_date, Batch.is_active, Batch.tenant_id == tenant_id
-    )
+    ).options(contains_eager(DailyBatch.batch))
     daily_batches = query.offset(skip).limit(limit).all()
     for daily in daily_batches:
         # Convert batch_no like 'B-0001' to integer 1
@@ -114,4 +114,3 @@ def delete_batch(db: Session, batch_id: int, tenant_id: str, changed_by: str):
             pass
         return True
     return False
-

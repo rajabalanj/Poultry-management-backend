@@ -15,6 +15,7 @@ class Batch(Base, TimestampMixin):
     date = Column(Date, default=lambda: datetime.now(pytz.timezone('Asia/Kolkata')).date())
     age = Column(Numeric(4, 1))
     opening_count = Column(Integer)
+    performance_standard_source = Column(String(50), nullable=True)
     daily_batches = relationship("DailyBatch", back_populates="batch")
     closing_date = Column(Date, nullable=True)
 

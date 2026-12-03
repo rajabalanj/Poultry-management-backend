@@ -27,7 +27,7 @@ A comprehensive management system for poultry operations, designed to streamline
 - **Total Eggs**: The sum of `table_eggs`, `jumbo`, and `cr` (cracked/rejects) collected for the day.
 - **Closing Count**: The bird count at the end of the day, calculated as: `opening_count` + `birds_added` - (`mortality` + `culls`).
 - **Hen Day (HD)**: The production efficiency ratio, calculated as `total_eggs` divided by `closing_count`.
-- **Standard Hen Day %**: The expected production percentage derived from the breed standard (Bovans White) based on the flock's current week of life.
+- **Performance standards**: Each batch can use the Bovans White, BV300, or Highline W-80 standard. Batches without an explicit selection use the tenant's configured default.
 - **Standard Feed Intake**: The recommended daily feed per bird (in grams) derived from the breed standard based on age.
 - **Actual Feed Consumption**: The total feed consumed by the batch for the day, calculated by aggregating the weight of all composition items categorized as 'Feed' used on that date.
 - **Batch Type**: Determined by the daily age of the flock (Chick: < 8 weeks, Grower: 8-17 weeks, Layer: > 17 weeks).
